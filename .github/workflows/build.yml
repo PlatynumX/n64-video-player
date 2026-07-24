@@ -1,0 +1,79 @@
+name: Build N64Video r1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+
+      - name: Prepare diagnostics
+        run: mkdir -p build-report
+
+      - name: Install host prerequisites
+        run: |
+          set -o pipefail
+          sudo apt-get update 2>&1 | tee build-report/apt-update.log
+          sudo apt-get install -y build-essential git wget 2>&1 | tee build-report/apt-install.log
+
+      - name: Install current libdragon MIPS64 toolchain
+        run: |
+          set -o pipefail
+          wget -q https://github.com/DragonMinded/libdragon/releases/download/toolchain-continuous-prerelease/gcc-toolchain-mips64-x86_64.deb
+          echo "136a4f0623addb841522cf33d90073794a30be2bdbc8827807d3b5543cefc2b9  gcc-toolchain-mips64-x86_64.deb" | sha256sum -c - | tee build-report/toolchain-sha256-check.log
+          sudo dpkg -i gcc-toolchain-mips64-x86_64.deb 2>&1 | tee build-report/toolchain-install.log
+          echo "N64_INST=/opt/libdragon" >> "$GITHUB_ENV"
+          echo "/opt/libdragon/bin" >> "$GITHUB_PATH"
+
+      - name: Build and install libdragon preview
+        run: |
+          set -o pipefail
+          git clone --depth 1 --branch preview https://github.com/DragonMinded/libdragon.git /tmp/libdragon 2>&1 | tee build-report/libdragon-clone.log
+          cd /tmp/libdragon
+          {
+            sudo env N64_INST=/opt/libdragon make -j2 install-mk
+            make -j2 clobber
+            make -j2 libdragon tools
+            sudo env N64_INST=/opt/libdragon make -j2 install tools-install
+          } 2>&1 | tee "$GITHUB_WORKSPACE/build-report/libdragon-build.log"
+          git rev-parse HEAD > "$GITHUB_WORKSPACE/build-report/libdragon-preview-sha.txt"
+
+      - name: Build ROM
+        run: |
+          set -o pipefail
+          export N64_INST=/opt/libdragon
+          {
+            make clean
+            make -j2
+          } 2>&1 | tee build-report/n64-build.log
+          test -s n64video-r1.z64
+
+      - name: Package build report
+        if: always()
+        run: |
+          cp -f main.c Makefile build-report/ || true
+          mips64-elf-gcc --version > build-report/toolchain-version.txt 2>&1 || true
+          if [ -f n64video-r1.z64 ]; then
+            sha256sum n64video-r1.z64 > build-report/rom-sha256.txt
+            stat -c '%n %s bytes' n64video-r1.z64 > build-report/rom-size.txt
+          fi
+
+      - name: Upload ROM
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: n64video-r1-rom
+          path: n64video-r1.z64
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: n64video-r1-build-report
+          path: build-report/
